@@ -1,13 +1,18 @@
-import type { LiquidDeformation } from './deformation';
+import { measureRadius, normalizeRadius, offsetTo, silhouettePath, type BlobBox } from './geometry';
+import { format } from './motionTokens';
 import {
-  measureRadius,
-  normalizeRadius,
-  offsetTo,
-  silhouettePath,
-  type BlobShape,
-  type BlobBox,
-  type CornerRadii,
-} from './geometry';
+  normalizeConfig,
+  pointFrom,
+  samePoint,
+  sameBehavior,
+  sameOutline,
+  visualPoint,
+  sampleMotion,
+  type LiquidGooeyItemConfig,
+  type Motion,
+  type NormalizedConfig,
+  type Point,
+} from './itemMotion';
 import {
   getLiquidGooeyBudget,
   releaseLiquidGooeyAnimation,
@@ -30,9 +35,8 @@ import {
   resolveMorphShape,
   snapEvolveState,
   type EvolveState,
-  type MorphTuning,
 } from './evolve';
-import { easingFunction, resolveTransition, type Transition } from './spring';
+import { easingFunction, resolveTransition } from './spring';
 
 export type LiquidGooeyMotionMode = 'static' | 'animated' | 'reduced';
 
@@ -46,65 +50,11 @@ const motionTransitions = {
   reduced: { acquire: 'reduced', settle: 'reduced', reduce: 'reduced', resume: 'static' },
 } as const satisfies Record<LiquidGooeyMotionMode, Record<MotionEvent, LiquidGooeyMotionMode>>;
 
-export type LiquidGooeyEffect = 'morph';
-
-export interface LiquidGooeyItemConfig {
-  effect?: LiquidGooeyEffect;
-  morph?: MorphTuning;
-  deformation?: LiquidDeformation;
-  /** Follow the child's rendered rect instead of applying the component transform. */
-  observe?: boolean;
-  x?: number;
-  y?: number;
-  scale?: number;
-  /**
-   * Vertical scale, when it differs from `scale`. Squash and stretch is the
-   * difference between a control that shrinks and one made of jelly, and it
-   * needs the two axes to disagree.
-   */
-  scaleY?: number;
-  transition?: Transition;
-  delay?: number;
-  radius?: number | CornerRadii;
-  /** Pour the silhouette's outline outward instead of leaving it a rectangle. */
-  blob?: BlobShape;
-}
-
 export interface LiquidGooeyItemRegistration {
   id: string;
   host: HTMLDivElement;
   blob: SVGPathElement;
   config: LiquidGooeyItemConfig;
-}
-
-interface NormalizedConfig {
-  effect?: LiquidGooeyEffect;
-  morph?: MorphTuning;
-  deformation?: LiquidDeformation;
-  observe: boolean;
-  x: number;
-  y: number;
-  scale: number;
-  scaleY: number;
-  transition?: Transition;
-  delay?: number;
-  radius?: number | CornerRadii;
-  blob?: BlobShape;
-}
-
-interface Point {
-  x: number;
-  y: number;
-  scale: number;
-  scaleY: number;
-}
-
-interface Motion {
-  from: Point;
-  to: Point;
-  start: number;
-  duration: number;
-  ease: (progress: number) => number;
 }
 
 interface TailElements {
@@ -131,52 +81,6 @@ interface Entry extends LiquidGooeyItemRegistration {
   lastContentFilter: string | null;
 }
 
-function finite(value: number | undefined, fallback: number): number {
-  return value !== undefined && Number.isFinite(value) ? value : fallback;
-}
-
-function normalizeConfig(config: LiquidGooeyItemConfig): NormalizedConfig {
-  const normalized: NormalizedConfig = {
-    observe: config.observe ?? false,
-    x: finite(config.x, 0),
-    y: finite(config.y, 0),
-    scale: Math.max(0.01, finite(config.scale, 1)),
-    scaleY: Math.max(0.01, finite(config.scaleY ?? config.scale, 1)),
-  };
-  if (config.effect !== undefined) normalized.effect = config.effect;
-  if (config.morph !== undefined) normalized.morph = config.morph;
-  if (config.deformation !== undefined) normalized.deformation = config.deformation;
-  if (config.transition !== undefined) normalized.transition = config.transition;
-  if (config.delay !== undefined) normalized.delay = Math.max(0, finite(config.delay, 0));
-  if (config.radius !== undefined) normalized.radius = config.radius;
-  if (config.blob !== undefined) normalized.blob = config.blob;
-  return normalized;
-}
-
-function pointFrom(config: NormalizedConfig): Point {
-  return { x: config.x, y: config.y, scale: config.scale, scaleY: config.scaleY };
-}
-
-function samePoint(a: Point, b: Point): boolean {
-  return a.x === b.x && a.y === b.y && a.scale === b.scale && a.scaleY === b.scaleY;
-}
-
-function sameBehavior(a: NormalizedConfig, b: NormalizedConfig): boolean {
-  return (
-    a.effect === b.effect &&
-    a.observe === b.observe &&
-    JSON.stringify(a.morph) === JSON.stringify(b.morph) &&
-    a.deformation === b.deformation &&
-    JSON.stringify(a.transition) === JSON.stringify(b.transition) &&
-    a.delay === b.delay &&
-    radiusKey(a.radius) === radiusKey(b.radius)
-  );
-}
-
-function radiusKey(radius: number | CornerRadii | undefined): string {
-  return radius === undefined ? '' : JSON.stringify(radius);
-}
-
 function sameBox(a: BlobBox | null, b: BlobBox): boolean {
   return Boolean(
     a &&
@@ -186,10 +90,6 @@ function sameBox(a: BlobBox | null, b: BlobBox): boolean {
     Math.abs(a.h - b.h) < 0.01 &&
     a.r.every((value, index) => Math.abs(value - (b.r[index] ?? 0)) < 0.01),
   );
-}
-
-function format(value: number): string {
-  return String(Math.round(value * 1000) / 1000);
 }
 
 /**
@@ -313,6 +213,8 @@ export class LiquidGooeyEngine {
     const target = pointFrom(config);
     const targetChanged = !samePoint(entry.target, target);
     const behaviorChanged = !sameBehavior(entry.config, config);
+    const observeChanged = entry.config.observe !== config.observe;
+    const outlineChanged = !sameOutline(entry.config.blob, config.blob);
     if (entry.config.deformation !== config.deformation)
       entry.config.deformation?.reset(entry.host);
     entry.config = config;
@@ -324,9 +226,12 @@ export class LiquidGooeyEngine {
       this.moveToTarget(entry, now);
       this.touch(now);
     } else if (behaviorChanged) {
+      if (observeChanged) this.snapEntry(entry);
       entry.lastPaint = null;
       if (!this.isDynamic(entry)) this.resetDynamicEntry(entry);
       else if (!this.reducedMotion && !this.ensureClaim()) this.snapAndReset(entry);
+      this.touch();
+    } else if (outlineChanged) {
       this.touch();
     } else return;
     this.wake();
@@ -346,8 +251,7 @@ export class LiquidGooeyEngine {
       return;
     }
     entry.motion = {
-      from: { ...entry.current },
-      to: { ...entry.target },
+      from: entry.current,
       start: now + (entry.config.delay ?? 0),
       duration,
       ease: easingFunction(easing),
@@ -581,7 +485,7 @@ export class LiquidGooeyEngine {
   }
 
   private snapEntry(entry: Entry): void {
-    entry.current = { ...entry.target };
+    entry.current = entry.target;
     entry.motion = null;
     entry.host.style.willChange = '';
     this.applyHost(entry);
@@ -594,31 +498,14 @@ export class LiquidGooeyEngine {
   }
 
   private advanceEntry(entry: Entry, now: number): boolean {
-    const motion = entry.motion;
-    if (!motion) return false;
-    if (entry.config.observe) {
-      entry.current = { ...entry.target };
-      entry.motion = null;
-      entry.host.style.willChange = '';
-      this.applyHost(entry);
+    if (!entry.motion) return false;
+    const current = entry.config.observe ? null : sampleMotion(entry.motion, entry.target, now);
+    if (!current) {
+      this.snapEntry(entry);
       return false;
     }
-    const progress = Math.min(1, Math.max(0, (now - motion.start) / motion.duration));
-    const eased = motion.ease(progress);
-    entry.current = {
-      x: motion.from.x + (motion.to.x - motion.from.x) * eased,
-      y: motion.from.y + (motion.to.y - motion.from.y) * eased,
-      scale: motion.from.scale + (motion.to.scale - motion.from.scale) * eased,
-      scaleY: motion.from.scaleY + (motion.to.scaleY - motion.from.scaleY) * eased,
-    };
+    entry.current = current;
     this.applyHost(entry);
-    if (progress >= 1) {
-      entry.current = { ...motion.to };
-      entry.motion = null;
-      entry.host.style.willChange = '';
-      this.applyHost(entry);
-      return false;
-    }
     return true;
   }
 
@@ -693,15 +580,6 @@ export class LiquidGooeyEngine {
     return true;
   }
 
-  private moveTarget(entry: Entry, box: BlobBox): MoveTarget {
-    return {
-      cx: box.x + box.w / 2 + entry.current.x,
-      cy: box.y + box.h / 2 + entry.current.y,
-      scale: entry.current.scale,
-      scaleY: entry.current.scaleY,
-    };
-  }
-
   private readBox(entry: Entry, group: HTMLElement): BlobBox {
     const target = (entry.host.firstElementChild as HTMLElement | null) ?? entry.host;
     let offset = offsetTo(entry.host, group);
@@ -731,12 +609,12 @@ export class LiquidGooeyEngine {
     entry: Entry,
     box: BlobBox,
   ): MoveTarget & { w: number; h: number; r: number } {
-    const observed = entry.config.observe;
+    const point = visualPoint(entry.config, entry.current);
     return {
-      cx: box.x + box.w / 2 + (observed ? 0 : entry.current.x),
-      cy: box.y + box.h / 2 + (observed ? 0 : entry.current.y),
-      scale: observed ? 1 : entry.current.scale,
-      scaleY: observed ? 1 : entry.current.scaleY,
+      cx: box.x + box.w / 2 + point.x,
+      cy: box.y + box.h / 2 + point.y,
+      scale: point.scale,
+      scaleY: point.scaleY,
       w: box.w,
       h: box.h,
       r: box.r[0] ?? 0,
@@ -810,7 +688,7 @@ export class LiquidGooeyEngine {
     boxChanged: boolean,
     isFirstBox: boolean,
   ): { changed: boolean; moving: boolean } {
-    const target = this.moveTarget(entry, box);
+    const target = this.dynamicTarget(entry, box);
     if (!isFirstBox && boxChanged && !this.reducedMotion && !this.claimed) {
       if (!this.ensureClaim()) {
         this.resetMoveEntry(entry);
@@ -838,11 +716,12 @@ export class LiquidGooeyEngine {
   }
 
   private paintEntry(entry: Entry, box: BlobBox): boolean {
-    const translateX = box.x + entry.current.x + (box.w * (1 - entry.current.scale)) / 2;
-    const translateY = box.y + entry.current.y + (box.h * (1 - entry.current.scaleY)) / 2;
+    const current = visualPoint(entry.config, entry.current);
+    const translateX = box.x + current.x + (box.w * (1 - current.scale)) / 2;
+    const translateY = box.y + current.y + (box.h * (1 - current.scaleY)) / 2;
     const transform =
       `translate(${format(translateX)} ${format(translateY)}) ` +
-      `scale(${format(entry.current.scale)} ${format(entry.current.scaleY)})`;
+      `scale(${format(current.scale)} ${format(current.scaleY)})`;
     const path = silhouettePath(0, 0, box.w, box.h, box.r, entry.config.blob);
     const fingerprint = `${path}|${transform}`;
     if (entry.lastPaint === fingerprint) return false;

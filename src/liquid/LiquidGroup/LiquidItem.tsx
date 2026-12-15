@@ -3,11 +3,11 @@ import { forwardRef, useCallback, useEffect, useId, useLayoutEffect, useMemo, us
 
 import { createPortal } from 'react-dom';
 
-import { type LiquidGooeyItemConfig } from '../engine';
+import { type LiquidGooeyItemConfig } from '../itemMotion';
 
 import { type LiquidItemProps } from './types';
 import { useLiquidGroupContext } from './context';
-import { sanitizeId, finite, joinClasses } from './resolve';
+import { sanitizeId, joinClasses } from './resolve';
 export const LiquidItemContent = forwardRef<
   HTMLDivElement,
   LiquidItemProps & { deformation?: LiquidDeformation; suppressMorph?: boolean }
@@ -57,10 +57,10 @@ export const LiquidItemContent = forwardRef<
       ...(observe === undefined && !deformationObserved
         ? {}
         : { observe: deformationObserved || observe }),
-      x: finite(x, 0),
-      y: finite(y, 0),
-      scale: finite(scale, 1),
-      ...(scaleY === undefined ? {} : { scaleY: finite(scaleY, 1) }),
+      x,
+      y,
+      scale,
+      ...(scaleY === undefined ? {} : { scaleY }),
     };
     if (transition !== undefined) next.transition = transition;
     if (delay !== undefined) next.delay = delay;

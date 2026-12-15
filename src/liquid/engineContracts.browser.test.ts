@@ -5,7 +5,8 @@ import {
   resetLiquidGooeyBudgetForTests,
   setLiquidGooeyBudget,
 } from './budget';
-import { LiquidGooeyEngine, type LiquidGooeyItemConfig } from './engine';
+import { LiquidGooeyEngine } from './engine';
+type LiquidGooeyItemConfig = Parameters<LiquidGooeyEngine['update']>[1];
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
@@ -132,5 +133,85 @@ describe('group animation ownership', () => {
     await frame();
     expect(blob.getAttribute('d')).toBeTruthy();
     expect(engine.getDebugState()).toMatchObject({ mode: 'static', claimed: false });
+  });
+});
+
+function clock() {
+  let now = 0;
+  let next = 0;
+  const frames = new Map<number, FrameRequestCallback>();
+  return {
+    options: {
+      now: () => now,
+      requestFrame(callback: FrameRequestCallback) {
+        frames.set(++next, callback);
+        return next;
+      },
+      cancelFrame: (id: number) => {
+        frames.delete(id);
+      },
+    },
+    step(ms: number) {
+      now += ms;
+      const pending = [...frames.values()];
+      frames.clear();
+      pending.forEach((callback) => callback(now));
+    },
+  };
+}
+
+describe('item updates', () => {
+  it('samples a delayed transition and retargets from the current pose without a jump', () => {
+    const time = clock();
+    const { engine, add } = scene(time.options);
+    const { host, blob } = add();
+    time.step(16);
+    engine.update('a', { x: 80, scale: 1.4, scaleY: 0.8, transition: linear, delay: 40 });
+    time.step(40);
+    expect(host.style.transform).toContain('translate(0px, 0px)');
+    time.step(80);
+    expect(host.style.transform).toBe('translate(40px, 0px) scale(1.2, 0.9)');
+    expect(blob.getAttribute('transform')).toBe('translate(42 14) scale(1.2 0.9)');
+    engine.update('a', { x: 8, transition: linear });
+    expect(host.style.transform).toContain('40px');
+    time.step(80);
+    expect(host.style.transform).toContain('24px');
+    time.step(80);
+    expect(host.style.transform).toContain('8px');
+    expect(host.style.willChange).toBe('');
+  });
+
+  it('repaints an outline-only change after sleep and goes back to sleep without a lease', async () => {
+    const { engine, add } = scene();
+    const { blob } = add('a', { radius: 14, blob: { amplitude: 3, seed: 2 } });
+    await settle(engine);
+    const first = blob.getAttribute('d');
+    expect(first).toContain(' C ');
+    engine.update('a', { radius: 14, blob: { amplitude: 3, seed: 5 } });
+    await frame();
+    expect(blob.getAttribute('d')).not.toBe(first);
+    expect(getLiquidGooeyBudget().activeGroups).toBe(0);
+    engine.update('a', { radius: 14 });
+    await frame();
+    expect(blob.getAttribute('d')).toContain(' A ');
+    await settle(engine);
+    engine.update('a', { radius: 14 });
+    expect(engine.getDebugState().awake).toBe(false);
+  });
+
+  it('switches transform ownership without applying a component offset twice', async () => {
+    const { engine, add } = scene();
+    const { host, child, blob } = add('a', { x: 15 });
+    child.style.transform = 'translateX(20px)';
+    await frame();
+    expect(blob.getAttribute('transform')).toContain('translate(25 12)');
+    engine.update('a', { x: 15, observe: true });
+    await frame();
+    expect(host.style.transform).toBe('');
+    expect(blob.getAttribute('transform')).toContain('translate(30 12)');
+    engine.update('a', { x: 15, observe: false });
+    await frame();
+    expect(host.style.transform).toContain('15px');
+    expect(blob.getAttribute('transform')).toContain('translate(25 12)');
   });
 });
