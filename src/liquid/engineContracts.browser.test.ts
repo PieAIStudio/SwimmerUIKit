@@ -215,3 +215,35 @@ describe('item updates', () => {
     expect(blob.getAttribute('transform')).toContain('translate(25 12)');
   });
 });
+
+describe('liquid paint ownership', () => {
+  it('composes cross-blur with the author filter and restores it on reduced motion', () => {
+    const time = clock();
+    const { engine, add } = scene(time.options);
+    const morph = { shape: true, contentBlur: 6 };
+    const { host } = add('a', { morph });
+    time.step(16);
+    engine.update('a', { morph, x: 150, transition: linear });
+    for (let i = 0; i < 4; i++) time.step(16);
+    expect(host.style.filter).toMatch(/^contrast\(1\.1\) blur\(/);
+    engine.setReducedMotion(true);
+    expect(host.style.filter).toBe('contrast(1.1)');
+    expect(host.style.willChange).toBe('');
+  });
+
+  it('hides a moving tail under reduced motion and removes its circles on detach', () => {
+    const time = clock();
+    const { engine, add, svg } = scene({ ...time.options, follow: true });
+    const { remove } = add();
+    time.step(16);
+    engine.update('a', { x: 160, transition: { duration: 0 } });
+    for (let i = 0; i < 4; i++) time.step(16);
+    const circles = [...svg.querySelectorAll('circle')];
+    expect(circles).toHaveLength(3);
+    expect(circles.some((circle) => Number(circle.getAttribute('r')) > 0)).toBe(true);
+    engine.setReducedMotion(true);
+    expect(circles.every((circle) => circle.getAttribute('r') === '0')).toBe(true);
+    remove();
+    expect(svg.querySelectorAll('circle')).toHaveLength(0);
+  });
+});

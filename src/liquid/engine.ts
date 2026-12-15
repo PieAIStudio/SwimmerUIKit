@@ -1,5 +1,5 @@
-import { measureRadius, normalizeRadius, offsetTo, silhouettePath, type BlobBox } from './geometry';
-import { format } from './motionTokens';
+import { measureRadius, normalizeRadius, offsetTo, type BlobBox } from './geometry';
+import { LiquidPaint, staticFrame, type SurfaceFrame } from './paint';
 import {
   normalizeConfig,
   pointFrom,
@@ -24,7 +24,6 @@ import {
   resolveMoveOptions,
   snapMoveState,
   type MoveState,
-  type MoveTailFrame,
   type MoveTarget,
 } from './move';
 import {
@@ -57,28 +56,16 @@ export interface LiquidGooeyItemRegistration {
   config: LiquidGooeyItemConfig;
 }
 
-interface TailElements {
-  lead: SVGCircleElement;
-  midA: SVGCircleElement;
-  midB: SVGCircleElement;
-  lastPaint: string | null;
-}
-
 interface Entry extends LiquidGooeyItemRegistration {
   config: NormalizedConfig;
   target: Point;
   current: Point;
   motion: Motion | null;
   lastBox: BlobBox | null;
-  lastPaint: string | null;
-  ownTransform: string;
+  paint: LiquidPaint;
   resizeObserver: ResizeObserver | null;
   move: MoveState | null;
-  tail: TailElements | null;
   evolve: EvolveState | null;
-  baseContentFilter: string;
-  contentBlurred: boolean;
-  lastContentFilter: string | null;
 }
 
 function sameBox(a: BlobBox | null, b: BlobBox): boolean {
@@ -179,18 +166,16 @@ export class LiquidGooeyEngine {
       current: pointFrom(config),
       motion: null,
       lastBox: null,
-      lastPaint: null,
-      ownTransform: '',
+      paint: new LiquidPaint(
+        registration.host,
+        registration.blob,
+        this.follow && !config.deformation,
+      ),
       resizeObserver: null,
       move: null,
-      tail: this.follow && !config.deformation ? this.createTailElements(registration.blob) : null,
       evolve: null,
-      baseContentFilter: registration.host.style.filter,
-      contentBlurred: false,
-      lastContentFilter: null,
     };
-    entry.host.style.transformOrigin = 'center';
-    this.applyHost(entry);
+    entry.paint.applyHost(entry.current, entry.config.observe);
     if (typeof ResizeObserver !== 'undefined') {
       entry.resizeObserver = new ResizeObserver(() => {
         this.touch();
@@ -227,7 +212,7 @@ export class LiquidGooeyEngine {
       this.touch(now);
     } else if (behaviorChanged) {
       if (observeChanged) this.snapEntry(entry);
-      entry.lastPaint = null;
+      entry.paint.invalidate();
       if (!this.isDynamic(entry)) this.resetDynamicEntry(entry);
       else if (!this.reducedMotion && !this.ensureClaim()) this.snapAndReset(entry);
       this.touch();
@@ -247,7 +232,7 @@ export class LiquidGooeyEngine {
     // An observed host is already moved by the caller.
     if (!contentMoves || entry.config.observe) {
       this.snapEntry(entry);
-      entry.lastPaint = null;
+      entry.paint.invalidate();
       return;
     }
     entry.motion = {
@@ -256,7 +241,7 @@ export class LiquidGooeyEngine {
       duration,
       ease: easingFunction(easing),
     };
-    entry.host.style.willChange = 'transform';
+    entry.paint.setAnimating(true);
   }
 
   private snapAndReset(entry: Entry): void {
@@ -302,13 +287,7 @@ export class LiquidGooeyEngine {
     if (this.raf) this.cancelFrame(this.raf);
     this.mutationObserver?.disconnect();
     this.removeListeners.forEach((remove) => remove());
-    for (const entry of this.items.values()) {
-      entry.resizeObserver?.disconnect();
-      entry.host.style.willChange = '';
-      this.clearContentBlur(entry);
-      entry.config.deformation?.reset(entry.host);
-      this.removeTailElements(entry);
-    }
+    for (const entry of this.items.values()) this.detach(entry);
     this.items.clear();
     this.changeMotion('settle');
     this.awake = false;
@@ -454,47 +433,24 @@ export class LiquidGooeyEngine {
     this.onFeaturePaddingChange?.(next);
   }
 
-  private clearContentBlur(entry: Entry): void {
-    if (!entry.contentBlurred && entry.lastContentFilter === null) return;
-    if (entry.baseContentFilter) entry.host.style.filter = entry.baseContentFilter;
-    else entry.host.style.removeProperty('filter');
-    entry.contentBlurred = false;
-    entry.lastContentFilter = null;
-  }
-
-  private writeContentBlur(entry: Entry, blur: number): void {
-    const value = Math.max(0, Number.isFinite(blur) ? blur : 0);
-    if (value <= 0.3) {
-      this.clearContentBlur(entry);
-      return;
-    }
-    const base = entry.baseContentFilter.trim();
-    const prefix = base && base !== 'none' ? `${base} ` : '';
-    const filter = `${prefix}blur(${format(value)}px)`;
-    if (entry.lastContentFilter === filter) return;
-    entry.host.style.filter = filter;
-    entry.lastContentFilter = filter;
-    entry.contentBlurred = true;
-  }
-
   private resetDynamicEntry(entry: Entry): void {
     entry.evolve = null;
-    this.clearContentBlur(entry);
+    entry.paint.clearBlur();
     entry.config.deformation?.reset(entry.host);
-    entry.lastPaint = null;
+    entry.paint.invalidate();
   }
 
   private snapEntry(entry: Entry): void {
     entry.current = entry.target;
     entry.motion = null;
-    entry.host.style.willChange = '';
-    this.applyHost(entry);
+    entry.paint.setAnimating(false);
+    entry.paint.applyHost(entry.current, entry.config.observe);
   }
 
   private resetMoveEntry(entry: Entry): void {
     entry.move = null;
-    entry.lastPaint = null;
-    this.hideTail(entry);
+    entry.paint.invalidate();
+    entry.paint.hideTail();
   }
 
   private advanceEntry(entry: Entry, now: number): boolean {
@@ -505,78 +461,7 @@ export class LiquidGooeyEngine {
       return false;
     }
     entry.current = current;
-    this.applyHost(entry);
-    return true;
-  }
-
-  private applyHost(entry: Entry): void {
-    if (entry.config.observe) {
-      if (entry.ownTransform && entry.host.style.transform === entry.ownTransform) {
-        entry.host.style.removeProperty('transform');
-      }
-      entry.ownTransform = '';
-      return;
-    }
-    const transform =
-      `translate(${format(entry.current.x)}px, ${format(entry.current.y)}px) ` +
-      `scale(${format(entry.current.scale)}, ${format(entry.current.scaleY)})`;
-    if (entry.ownTransform === transform) return;
-    entry.ownTransform = transform;
-    entry.host.style.transform = transform;
-  }
-
-  private createTailElements(blob: SVGPathElement): TailElements | null {
-    const parent = blob.parentElement;
-    if (!parent) return null;
-    const document = blob.ownerDocument;
-    const makeCircle = (name: string): SVGCircleElement => {
-      const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-      circle.setAttribute('data-liquid-gooey-move-tail', name);
-      circle.setAttribute('r', '0');
-      return circle;
-    };
-    const lead = makeCircle('lead');
-    const midA = makeCircle('mid-a');
-    const midB = makeCircle('mid-b');
-    parent.insertBefore(lead, blob);
-    parent.insertBefore(midA, blob);
-    parent.insertBefore(midB, blob);
-    return { lead, midA, midB, lastPaint: null };
-  }
-
-  private removeTailElements(entry: Entry): void {
-    entry.tail?.lead.remove();
-    entry.tail?.midA.remove();
-    entry.tail?.midB.remove();
-    entry.tail = null;
-  }
-
-  private hideTail(entry: Entry): void {
-    const tail = entry.tail;
-    if (!tail || tail.lastPaint === 'hidden') return;
-    tail.lead.setAttribute('r', '0');
-    tail.midA.setAttribute('r', '0');
-    tail.midB.setAttribute('r', '0');
-    tail.lastPaint = 'hidden';
-  }
-
-  private paintTail(entry: Entry, frame: MoveTailFrame): boolean {
-    const tail = entry.tail;
-    if (!tail || tail.lastPaint === frame.fingerprint) return false;
-    if (!frame.visible) {
-      this.hideTail(entry);
-      return true;
-    }
-    tail.lead.setAttribute('cx', String(frame.cx));
-    tail.lead.setAttribute('cy', String(frame.cy));
-    tail.lead.setAttribute('r', String(frame.radius));
-    tail.midA.setAttribute('cx', String(frame.midACx));
-    tail.midA.setAttribute('cy', String(frame.midACy));
-    tail.midA.setAttribute('r', String(frame.midARadius));
-    tail.midB.setAttribute('cx', String(frame.midBCx));
-    tail.midB.setAttribute('cy', String(frame.midBCy));
-    tail.midB.setAttribute('r', String(frame.midBRadius));
-    tail.lastPaint = frame.fingerprint;
+    entry.paint.applyHost(entry.current, entry.config.observe);
     return true;
   }
 
@@ -621,114 +506,58 @@ export class LiquidGooeyEngine {
     };
   }
 
-  private paintEvolveEntry(
-    entry: Entry,
-    box: BlobBox,
-    dt: number,
-    isFirstBox: boolean,
-  ): { changed: boolean; moving: boolean } {
+  private dynamicFrame(entry: Entry, box: BlobBox, dt: number, first: boolean): SurfaceFrame {
     const target = this.dynamicTarget(entry, box);
-    if (!entry.evolve) entry.evolve = createEvolveState(target);
-    if (this.reducedMotion || (!this.claimed && !isFirstBox)) snapEvolveState(entry.evolve, target);
-    const options = resolveEvolveOptions(this.getGroup(), entry.config.morph);
-    const frame = advanceEvolve(
+    const snap = this.reducedMotion || (!this.claimed && !first);
+    const group = this.getGroup();
+    if (entry.config.deformation) {
+      return entry.config.deformation.paint({ group, host: entry.host, target, box, dt, snap });
+    }
+    entry.evolve ??= createEvolveState(target);
+    if (snap) snapEvolveState(entry.evolve, target);
+    const options = resolveEvolveOptions(group, entry.config.morph);
+    return advanceEvolve(
       entry.evolve,
       target,
-      this.reducedMotion || (!this.claimed && !isFirstBox) ? 0 : dt,
+      snap ? 0 : dt,
       this.now(),
       options,
       entry.config.blob,
     );
-    const fingerprint = `${frame.path}|${frame.transform}`;
-    let changed = false;
-    if (entry.lastPaint !== fingerprint) {
-      entry.lastPaint = fingerprint;
-      entry.blob.setAttribute('d', frame.path);
-      entry.blob.setAttribute('transform', frame.transform);
-      changed = true;
-    }
-    this.hideTail(entry);
-    this.writeContentBlur(entry, frame.contentBlur);
-    return {
-      changed,
-      moving: !this.reducedMotion && this.claimed && frame.moving,
-    };
   }
 
-  private paintDeformedEntry(
-    entry: Entry,
-    box: BlobBox,
-    dt: number,
-    isFirstBox: boolean,
-  ): { changed: boolean; moving: boolean } {
-    const frame = entry.config.deformation!.paint({
-      group: this.getGroup(),
-      host: entry.host,
-      target: this.dynamicTarget(entry, box),
-      box,
-      dt,
-      snap: this.reducedMotion || (!this.claimed && !isFirstBox),
-    });
-    let changed = false;
-    if (entry.lastPaint !== frame.fingerprint) {
-      entry.lastPaint = frame.fingerprint;
-      entry.blob.setAttribute('d', frame.path);
-      entry.blob.setAttribute('transform', frame.transform);
-      changed = true;
-    }
-    this.hideTail(entry);
-    this.clearContentBlur(entry);
-    return { changed, moving: !this.reducedMotion && this.claimed && frame.moving };
-  }
-
-  private paintFollowEntry(
-    entry: Entry,
-    box: BlobBox,
-    dt: number,
-    boxChanged: boolean,
-    isFirstBox: boolean,
-  ): { changed: boolean; moving: boolean } {
+  private followFrame(entry: Entry, box: BlobBox, dt: number): SurfaceFrame {
     const target = this.dynamicTarget(entry, box);
-    if (!isFirstBox && boxChanged && !this.reducedMotion && !this.claimed) {
-      if (!this.ensureClaim()) {
-        this.resetMoveEntry(entry);
-        entry.move = createMoveState(target);
-      }
-    }
-    if (!entry.move) entry.move = createMoveState(target);
-    if (this.reducedMotion) {
-      // Reduced motion keeps the same crisp filtered silhouette, but never
-      // spends a process-wide animation slot or leaves a tail behind.
-      snapMoveState(entry.move, target);
-    }
-    const options = this.moveOptions ?? (this.moveOptions = resolveMoveOptions(this.getGroup()));
-    const frame = advanceMove(entry.move, target, box, this.reducedMotion ? 0 : dt, options);
-    const fingerprint = `${frame.path}|${frame.transform}`;
-    let changed = false;
-    if (entry.lastPaint !== fingerprint) {
-      entry.lastPaint = fingerprint;
-      entry.blob.setAttribute('d', frame.path);
-      entry.blob.setAttribute('transform', frame.transform);
-      changed = true;
-    }
-    if (this.paintTail(entry, frame.tail)) changed = true;
-    return { changed, moving: !this.reducedMotion && frame.moving && this.claimed };
+    entry.move ??= createMoveState(target);
+    if (this.reducedMotion) snapMoveState(entry.move, target);
+    this.moveOptions ??= resolveMoveOptions(this.getGroup());
+    return advanceMove(entry.move, target, box, this.reducedMotion ? 0 : dt, this.moveOptions);
   }
 
-  private paintEntry(entry: Entry, box: BlobBox): boolean {
-    const current = visualPoint(entry.config, entry.current);
-    const translateX = box.x + current.x + (box.w * (1 - current.scale)) / 2;
-    const translateY = box.y + current.y + (box.h * (1 - current.scaleY)) / 2;
-    const transform =
-      `translate(${format(translateX)} ${format(translateY)}) ` +
-      `scale(${format(current.scale)} ${format(current.scaleY)})`;
-    const path = silhouettePath(0, 0, box.w, box.h, box.r, entry.config.blob);
-    const fingerprint = `${path}|${transform}`;
-    if (entry.lastPaint === fingerprint) return false;
-    entry.lastPaint = fingerprint;
-    entry.blob.setAttribute('d', path);
-    entry.blob.setAttribute('transform', transform);
-    return true;
+  private surfaceFrame(
+    entry: Entry,
+    box: BlobBox,
+    dt: number,
+    first: boolean,
+    changed: boolean,
+  ): SurfaceFrame {
+    const dynamic = this.isDynamic(entry);
+    // A web layout change may start movement independently of a React update.
+    if (
+      !first &&
+      changed &&
+      this.mode === 'static' &&
+      (dynamic || this.follow) &&
+      !this.ensureClaim()
+    ) {
+      if (dynamic) {
+        this.resetDynamicEntry(entry);
+        this.snapEntry(entry);
+      } else this.resetMoveEntry(entry);
+    }
+    if (dynamic) return this.dynamicFrame(entry, box, dt, first);
+    if (this.follow) return this.followFrame(entry, box, dt);
+    return staticFrame(box, visualPoint(entry.config, entry.current), entry.config.blob);
   }
 
   private loop = (now: number): void => {
@@ -763,7 +592,7 @@ export class LiquidGooeyEngine {
         if (boxChanged) changedBoxIds.add(entry.id);
         if (boxChanged) {
           entry.lastBox = box;
-          entry.lastPaint = null;
+          entry.paint.invalidate();
           geometryChanged = true;
         }
       }
@@ -773,27 +602,9 @@ export class LiquidGooeyEngine {
         if (!box) continue;
         const isFirstBox = firstBoxIds.has(entry.id);
         const boxChanged = changedBoxIds.has(entry.id);
-        if (
-          this.isDynamic(entry) &&
-          boxChanged &&
-          !isFirstBox &&
-          !this.reducedMotion &&
-          !this.claimed
-        ) {
-          if (!this.ensureClaim()) {
-            this.resetDynamicEntry(entry);
-            this.snapEntry(entry);
-          }
-        }
-        const paint = this.isDeformed(entry)
-          ? this.paintDeformedEntry(entry, box, dt, isFirstBox)
-          : this.isShape(entry)
-            ? this.paintEvolveEntry(entry, box, dt, isFirstBox)
-            : this.follow
-              ? this.paintFollowEntry(entry, box, dt, boxChanged, isFirstBox)
-              : { changed: this.paintEntry(entry, box), moving: false };
-        if (paint.changed) geometryChanged = true;
-        if (paint.moving) moving = true;
+        const frame = this.surfaceFrame(entry, box, dt, isFirstBox, boxChanged);
+        if (entry.paint.write(frame)) geometryChanged = true;
+        if (this.claimed && frame.moving) moving = true;
       }
     }
 
@@ -823,7 +634,7 @@ export class LiquidGooeyEngine {
         }
         if (mutation.type === 'attributes' && mutation.attributeName === 'style') {
           const entry = [...this.items.values()].find((item) => item.host === target);
-          if (entry && entry.ownTransform === entry.host.style.transform) continue;
+          if (entry?.paint.ownsTransform) continue;
         }
         externalChange = true;
         break;
@@ -852,14 +663,16 @@ export class LiquidGooeyEngine {
     this.removeListeners.push(() => window.removeEventListener('scroll', wake, true));
   }
 
+  private detach(entry: Entry): void {
+    entry.resizeObserver?.disconnect();
+    entry.paint.dispose();
+    entry.config.deformation?.reset(entry.host);
+  }
+
   private unregister(id: string): void {
     const entry = this.items.get(id);
     if (!entry) return;
-    entry.resizeObserver?.disconnect();
-    entry.host.style.willChange = '';
-    this.clearContentBlur(entry);
-    entry.config.deformation?.reset(entry.host);
-    this.removeTailElements(entry);
+    this.detach(entry);
     this.items.delete(id);
     this.updateFeaturePadding();
     if (this.items.size === 0) {

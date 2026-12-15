@@ -42,26 +42,17 @@ export const LiquidItemContent = forwardRef<
     // The image layer owns `melt`; the shared SVG engine only understands the
     // Morph/Bend surface names. Move is the group-level `motion="follow"` mode,
     // not an item effect — a leftover `"move"` string is ignored.
-    const engineEffect = effect === 'morph' ? effect : undefined;
-    const deformationObserved = deformation !== undefined;
-    const effectiveMorph =
-      deformation !== undefined ||
-      (follow && morph === undefined && effect !== 'morph') ||
-      (suppressMorph && morph === undefined && effect !== 'morph')
-        ? undefined
-        : (morph ?? {});
-    const next: LiquidGooeyItemConfig = {
-      ...(engineEffect === undefined ? {} : { effect: engineEffect }),
-      ...(effectiveMorph === undefined ? {} : { morph: effectiveMorph }),
-      ...(deformation === undefined ? {} : { deformation }),
-      ...(observe === undefined && !deformationObserved
-        ? {}
-        : { observe: deformationObserved || observe }),
-      x,
-      y,
-      scale,
-      ...(scaleY === undefined ? {} : { scaleY }),
-    };
+    const next: LiquidGooeyItemConfig = { x, y, scale };
+    if (effect === 'morph') next.effect = effect;
+    if (deformation !== undefined) {
+      next.deformation = deformation;
+      next.observe = true;
+    } else {
+      if (observe !== undefined) next.observe = observe;
+      if (morph !== undefined || effect === 'morph' || !(follow || suppressMorph))
+        next.morph = morph ?? {};
+    }
+    if (scaleY !== undefined) next.scaleY = scaleY;
     if (transition !== undefined) next.transition = transition;
     if (delay !== undefined) next.delay = delay;
     if (radius !== undefined) next.radius = radius;
