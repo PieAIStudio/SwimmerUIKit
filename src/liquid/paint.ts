@@ -48,9 +48,8 @@ function paintCircle(circle: SVGCircleElement, x: number, y: number, r: number):
 
 /** One writer per item. Observed transforms and author filters stay caller-owned. */
 export class LiquidPaint {
-  private readonly baseFilter: string;
   private readonly circles: Tail | null;
-  private lastFilter: string | null = null;
+  private blur: { author: string; applied: string } | null = null;
   private lastPaint: string | null = null;
   private lastTail: string | null = null;
   private transform = '';
@@ -60,7 +59,6 @@ export class LiquidPaint {
     private readonly blob: SVGPathElement,
     follow: boolean,
   ) {
-    this.baseFilter = host.style.filter;
     this.circles = follow ? createTail(blob) : null;
     host.style.transformOrigin = 'center';
   }
@@ -105,20 +103,23 @@ export class LiquidPaint {
   }
 
   clearBlur(): void {
-    if (this.lastFilter === null) return;
-    if (this.baseFilter) this.host.style.filter = this.baseFilter;
-    else this.host.style.removeProperty('filter');
-    this.lastFilter = null;
+    if (!this.blur) return;
+    const { style } = this.host;
+    if (style.filter === this.blur.applied) style.filter = this.blur.author;
+    this.blur = null;
   }
 
   private setBlur(blur: number): void {
     if (!Number.isFinite(blur) || blur <= 0.3) return this.clearBlur();
-    const base = this.baseFilter.trim();
-    const prefix = base && base !== 'none' ? `${base} ` : '';
+    const { style } = this.host;
+    const current = style.filter;
+    // Only our last write contains an engine blur. A new caller value replaces the whole filter.
+    const author = this.blur?.applied === current ? this.blur.author : current;
+    const prefix = author && author !== 'none' ? `${author} ` : '';
     const filter = `${prefix}blur(${format(blur)}px)`;
-    if (this.lastFilter === filter) return;
-    this.host.style.filter = filter;
-    this.lastFilter = filter;
+    if (current === filter) return;
+    style.filter = filter;
+    this.blur = { author, applied: style.filter };
   }
 
   hideTail(): void {

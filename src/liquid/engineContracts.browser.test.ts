@@ -33,10 +33,10 @@ function scene(options: Partial<ConstructorParameters<typeof LiquidGooeyEngine>[
     engine.dispose();
     group.remove();
   });
-  function add(id = 'a', config: LiquidGooeyItemConfig = {}) {
+  function add(id = 'a', config: LiquidGooeyItemConfig = {}, filter = 'contrast(1.1)') {
     const host = document.createElement('div');
-    host.style.cssText =
-      'position:absolute;left:10px;top:12px;width:80px;height:40px;filter:contrast(1.1)';
+    host.style.cssText = 'position:absolute;left:10px;top:12px;width:80px;height:40px';
+    host.style.filter = filter;
     const child = document.createElement('div');
     child.style.cssText = 'width:100%;height:100%';
     host.append(child);
@@ -217,19 +217,66 @@ describe('item updates', () => {
 });
 
 describe('liquid paint ownership', () => {
-  it('composes cross-blur with the author filter and restores it on reduced motion', () => {
+  const morph = { shape: true, contentBlur: 6 };
+
+  function startBlur() {
     const time = clock();
     const { engine, add } = scene(time.options);
-    const morph = { shape: true, contentBlur: 6 };
-    const { host } = add('a', { morph });
+    const { host, remove } = add('a', { morph });
     time.step(16);
     engine.update('a', { morph, x: 150, transition: linear });
     for (let i = 0; i < 4; i++) time.step(16);
     expect(host.style.filter).toMatch(/^contrast\(1\.1\) blur\(/);
+    return { host, engine, time, remove };
+  }
+
+  it('composes cross-blur with the author filter and restores it on reduced motion', () => {
+    const { engine, host } = startBlur();
     engine.setReducedMotion(true);
     expect(host.style.filter).toBe('contrast(1.1)');
     expect(host.style.willChange).toBe('');
   });
+
+  it('keeps the latest caller filter when a sleeping Morph wrapper moves by CSS', async () => {
+    const { engine, add } = scene();
+    const { host, blob } = add('a', { morph }, 'grayscale(1)');
+    await settle(engine);
+    expect(blob.getAttribute('transform')).toContain('translate(50 32)');
+    host.style.filter = 'grayscale(0)';
+    await Promise.resolve();
+    await settle(engine);
+    expect(host.style.filter).toBe('grayscale(0)');
+    host.style.left = '160px';
+    await Promise.resolve();
+    await frame();
+    expect(host.style.filter).toMatch(/^grayscale\(0\) blur\([\d.]+px\)$/);
+    await settle(engine);
+    expect(host.style.filter).toBe('grayscale(0)');
+    expect(blob.getAttribute('transform')).toContain('translate(200 32)');
+  });
+
+  it('composes one engine blur over an author replacement on successive frames', () => {
+    const { host, engine, time } = startBlur();
+    host.style.filter = 'grayscale(0)';
+    for (let i = 0; i < 6; i++) {
+      time.step(16);
+      expect(host.style.filter).toMatch(/^grayscale\(0\) blur\([\d.]+px\)$/);
+    }
+    engine.setReducedMotion(true);
+    expect(host.style.filter).toBe('grayscale(0)');
+  });
+
+  it.each(['reduce', 'detach', 'dispose'])(
+    'does not undo a caller filter replacement just before %s',
+    (action) => {
+      const { host, engine, remove } = startBlur();
+      host.style.filter = 'blur(2px)';
+      if (action === 'reduce') engine.setReducedMotion(true);
+      else if (action === 'detach') remove();
+      else engine.dispose();
+      expect(host.style.filter).toBe('blur(2px)');
+    },
+  );
 
   it('hides a moving tail under reduced motion and removes its circles on detach', () => {
     const time = clock();
