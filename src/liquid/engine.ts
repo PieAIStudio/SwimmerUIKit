@@ -1,4 +1,5 @@
-import { measureRadius, normalizeRadius, offsetTo, type BlobBox } from './geometry';
+import type { BlobBox } from './geometry';
+import { LayoutObserver, boxChange, boxReader, featureBox, type BoxChange } from './measure';
 import { LiquidPaint, staticFrame, type SurfaceFrame } from './paint';
 import {
   normalizeConfig,
@@ -7,6 +8,7 @@ import {
   sameBehavior,
   sameOutline,
   visualPoint,
+  dynamicTarget,
   sampleMotion,
   type LiquidGooeyItemConfig,
   type Motion,
@@ -24,7 +26,6 @@ import {
   resolveMoveOptions,
   snapMoveState,
   type MoveState,
-  type MoveTarget,
 } from './move';
 import {
   advanceEvolve,
@@ -63,132 +64,85 @@ interface Entry extends LiquidGooeyItemRegistration {
   motion: Motion | null;
   lastBox: BlobBox | null;
   paint: LiquidPaint;
-  resizeObserver: ResizeObserver | null;
   move: MoveState | null;
   evolve: EvolveState | null;
 }
 
-function sameBox(a: BlobBox | null, b: BlobBox): boolean {
-  return Boolean(
-    a &&
-    Math.abs(a.x - b.x) < 0.01 &&
-    Math.abs(a.y - b.y) < 0.01 &&
-    Math.abs(a.w - b.w) < 0.01 &&
-    Math.abs(a.h - b.h) < 0.01 &&
-    a.r.every((value, index) => Math.abs(value - (b.r[index] ?? 0)) < 0.01),
-  );
+interface Measurement {
+  entry: Entry;
+  box: BlobBox;
+  change: BoxChange;
+}
+
+interface EngineOptions {
+  getGroup: () => HTMLElement | null;
+  getFilterArea: () => number;
+  reducedMotion?: boolean;
+  onModeChange?: (mode: LiquidGooeyMotionMode) => void;
+  onFeaturePaddingChange?: (padding: number) => void;
+  follow?: boolean;
+  now?: () => number;
+  requestFrame?: (callback: FrameRequestCallback) => number;
+  cancelFrame?: (handle: number) => void;
 }
 
 /**
- * One per-group clock for component-driven morph motion.
- *
- * It writes the real DOM wrapper and its SVG path in the same tick. This is
- * intentionally smaller than a general measurement engine: this kit supports
- * component-driven Morph shape evolution, observed Bend geometry, and the
- * adopted Move follow surface. Image melt, dissolve, and snapshot observers
- * remain outside this package boundary.
+ * One clock advances content, measures layout, then paints the group's SVG.
+ * Optional effects supply deformation frames through the item config.
  */
 export class LiquidGooeyEngine {
-  private readonly getGroup: () => HTMLElement | null;
-
-  private readonly getFilterArea: () => number;
-
-  private readonly onModeChange: ((mode: LiquidGooeyMotionMode) => void) | undefined;
-
-  private readonly onFeaturePaddingChange: ((padding: number) => void) | undefined;
-
-  private readonly nowFn: () => number;
-
-  private readonly requestFrame: (callback: FrameRequestCallback) => number;
-
-  private readonly cancelFrame: (handle: number) => void;
-
-  private readonly follow: boolean;
-
   private readonly items = new Map<string, Entry>();
+  private readonly layout = new LayoutObserver(
+    () => {
+      this.touch();
+      this.wake();
+    },
+    () => this.frame !== null,
+  );
 
-  private readonly removeListeners: Array<() => void> = [];
-
-  private mutationObserver: MutationObserver | null = null;
-
-  private awake = false;
-
-  private raf = 0;
-
-  private needsPaint = false;
-
-  private lastActivity = 0;
-
-  private budgetWarningEmitted = false;
-
-  private filterArea = 0;
-
-  private featurePadding = 0;
-
-  private mode: LiquidGooeyMotionMode;
-
+  // A request id can be zero. Keeping it through the callback also coalesces
+  // wakeups during paint without a second flag or a second animation loop.
+  private frame: number | null = null;
   private lastFrameTime: number | null = null;
-
+  private lastActivity = 0;
+  private mode: LiquidGooeyMotionMode;
+  private budgetWarningEmitted = false;
+  private filterArea = 0;
+  private featurePadding = 0;
   private moveOptions: ReturnType<typeof resolveMoveOptions> | null = null;
 
-  private disposed = false;
-
-  constructor(options: {
-    getGroup: () => HTMLElement | null;
-    getFilterArea: () => number;
-    reducedMotion?: boolean;
-    onModeChange?: (mode: LiquidGooeyMotionMode) => void;
-    onFeaturePaddingChange?: (padding: number) => void;
-    follow?: boolean;
-    now?: () => number;
-    requestFrame?: (callback: FrameRequestCallback) => number;
-    cancelFrame?: (handle: number) => void;
-  }) {
-    this.getGroup = options.getGroup;
-    this.getFilterArea = options.getFilterArea;
+  constructor(private readonly options: EngineOptions) {
     this.mode = options.reducedMotion ? 'reduced' : 'static';
-    this.onModeChange = options.onModeChange;
-    this.onFeaturePaddingChange = options.onFeaturePaddingChange;
-    this.follow = options.follow ?? false;
-    this.nowFn = options.now ?? (() => performance.now());
-    this.requestFrame = options.requestFrame ?? ((callback) => requestAnimationFrame(callback));
-    this.cancelFrame = options.cancelFrame ?? ((handle) => cancelAnimationFrame(handle));
   }
 
   register(registration: LiquidGooeyItemRegistration): () => void {
-    this.revive();
     this.unregister(registration.id);
     const config = normalizeConfig(registration.config);
+    const initial = pointFrom(config);
     const entry: Entry = {
       ...registration,
       config,
-      target: pointFrom(config),
-      current: pointFrom(config),
+      target: initial,
+      current: initial,
       motion: null,
       lastBox: null,
       paint: new LiquidPaint(
         registration.host,
         registration.blob,
-        this.follow && !config.deformation,
+        this.options.follow === true && !config.deformation,
       ),
-      resizeObserver: null,
       move: null,
       evolve: null,
     };
     entry.paint.applyHost(entry.current, entry.config.observe);
-    if (typeof ResizeObserver !== 'undefined') {
-      entry.resizeObserver = new ResizeObserver(() => {
-        this.touch();
-        this.wake();
-      });
-      entry.resizeObserver.observe(entry.host);
-    }
     this.items.set(entry.id, entry);
     this.updateFeaturePadding();
-    this.ensureSources();
+    this.layout.observe(entry.host, this.options.getGroup());
     this.touch();
     this.wake();
-    return () => this.unregister(entry.id);
+    return () => {
+      if (this.items.get(entry.id) === entry) this.unregister(entry.id);
+    };
   }
 
   update(id: string, configInput: LiquidGooeyItemConfig): void {
@@ -226,7 +180,7 @@ export class LiquidGooeyEngine {
     if (this.reducedMotion) return this.snapAndReset(entry);
     const { duration, easing } = resolveTransition(entry.config.transition);
     const contentMoves = duration > 0;
-    const animate = contentMoves || this.follow || this.isDynamic(entry);
+    const animate = contentMoves || this.options.follow || this.isDynamic(entry);
     if (!animate || !this.ensureClaim()) return this.snapAndReset(entry);
     // Follow can animate the silhouette independently of a jumping host.
     // An observed host is already moved by the caller.
@@ -257,7 +211,6 @@ export class LiquidGooeyEngine {
     }
     this.changeMotion(reduced ? 'reduce' : 'resume');
     this.touch();
-    this.needsPaint = true;
     this.wake();
   }
 
@@ -269,29 +222,32 @@ export class LiquidGooeyEngine {
       for (const entry of this.items.values()) this.snapAndReset(entry);
       this.changeMotion('settle');
     }
-    this.needsPaint = true;
     this.wake();
   }
 
   wake(): void {
-    if (this.disposed || this.items.size === 0) return;
-    this.needsPaint = true;
-    if (this.awake) return;
-    this.awake = true;
-    this.raf = this.requestFrame(this.loop);
+    if (!this.items.size || this.frame !== null) return;
+    this.frame = this.options.requestFrame
+      ? this.options.requestFrame(this.loop)
+      : requestAnimationFrame(this.loop);
   }
 
   dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
-    if (this.raf) this.cancelFrame(this.raf);
-    this.mutationObserver?.disconnect();
-    this.removeListeners.forEach((remove) => remove());
     for (const entry of this.items.values()) this.detach(entry);
     this.items.clear();
-    this.changeMotion('settle');
-    this.awake = false;
+    this.stop();
+    this.budgetWarningEmitted = false;
+  }
+
+  private stop(): void {
+    this.layout.disconnect();
+    if (this.frame !== null) {
+      if (this.options.cancelFrame) this.options.cancelFrame(this.frame);
+      else cancelAnimationFrame(this.frame);
+    }
+    this.frame = null;
     this.lastFrameTime = null;
+    this.changeMotion('settle');
   }
 
   /** Test/debug evidence without exposing the internals of an item. */
@@ -304,7 +260,7 @@ export class LiquidGooeyEngine {
     featurePadding: number;
   } {
     return {
-      awake: this.awake,
+      awake: this.frame !== null,
       mode: this.mode,
       itemCount: this.items.size,
       claimed: this.claimed,
@@ -314,7 +270,7 @@ export class LiquidGooeyEngine {
   }
 
   private now(): number {
-    return this.nowFn();
+    return this.options.now?.() ?? performance.now();
   }
 
   private touch(now = this.now()): void {
@@ -334,34 +290,24 @@ export class LiquidGooeyEngine {
     if (this.mode === next) return;
     if (this.claimed) releaseLiquidGooeyAnimation();
     this.mode = next;
-    this.onModeChange?.(next);
+    this.options.onModeChange?.(next);
   }
 
   private ensureClaim(): boolean {
     if (this.mode !== 'static') return this.claimed;
-    const areaFromHost = this.getFilterArea();
+    const areaFromHost = this.options.getFilterArea();
     if (Number.isFinite(areaFromHost)) this.filterArea = Math.max(0, areaFromHost);
     if (!tryAcquireLiquidGooeyAnimation(this.filterArea)) {
       this.warnBudgetFallback();
       return false;
     }
-    this.moveOptions = resolveMoveOptions(this.getGroup());
+    this.moveOptions = resolveMoveOptions(this.options.getGroup());
     this.changeMotion('acquire');
     return true;
   }
 
-  /**
-   * Say, once, that this group stopped animating.
-   *
-   * Deliberately not gated on a development flag. `import.meta.env.DEV`
-   * is resolved when *this package* is built, not when the app using it is,
-   * so a dev-only guard here is baked to `false` in the published artifact
-   * and the warning never reaches anyone. That is what happened: the kit
-   * shipped a diagnostic for silent degradation that was itself silent.
-   *
-   * A group that quietly stops animating is a product defect the consumer
-   * needs to see, in whatever build they are running. Once per engine.
-   */
+  // Warn once in every build. A dev-only guard is folded away when this
+  // package is built and would silently hide degradation in consuming apps.
   private warnBudgetFallback(): void {
     if (this.budgetWarningEmitted) return;
     this.budgetWarningEmitted = true;
@@ -376,40 +322,11 @@ export class LiquidGooeyEngine {
     );
   }
 
-  private revive(): void {
-    if (!this.disposed) return;
-    this.disposed = false;
-    this.mutationObserver = null;
-    this.removeListeners.length = 0;
-    this.lastFrameTime = null;
-    this.budgetWarningEmitted = false;
-  }
-
-  private isDeformed(entry: Entry): boolean {
-    return entry.config.deformation !== undefined;
-  }
-
-  private isShape(entry: Entry): boolean {
-    return (
-      !this.isDeformed(entry) &&
-      entry.config.morph !== undefined &&
-      resolveMorphShape(this.getGroup(), entry.config.morph)
-    );
-  }
-
   private isDynamic(entry: Entry): boolean {
-    return this.isDeformed(entry) || this.isShape(entry);
-  }
-
-  private featureBox(entry: Entry): BlobBox {
     return (
-      entry.lastBox ?? {
-        x: 0,
-        y: 0,
-        w: Math.max(1, entry.host.offsetWidth),
-        h: Math.max(1, entry.host.offsetHeight),
-        r: [0, 0, 0, 0],
-      }
+      entry.config.deformation !== undefined ||
+      (entry.config.morph !== undefined &&
+        resolveMorphShape(this.options.getGroup(), entry.config.morph))
     );
   }
 
@@ -421,16 +338,21 @@ export class LiquidGooeyEngine {
   private updateFeaturePadding(): void {
     let next = 0;
     for (const entry of this.items.values()) {
-      const box = this.featureBox(entry);
-      if (this.isDeformed(entry)) {
-        next = Math.max(next, entry.config.deformation!.padding(this.getGroup(), box));
-      } else if (this.isShape(entry)) {
-        next = Math.max(next, evolveFilterPadding(this.getGroup(), entry.config.morph));
+      if (entry.config.deformation) {
+        next = Math.max(
+          next,
+          entry.config.deformation.padding(
+            this.options.getGroup(),
+            featureBox(entry.host, entry.lastBox),
+          ),
+        );
+      } else if (this.isDynamic(entry)) {
+        next = Math.max(next, evolveFilterPadding(this.options.getGroup(), entry.config.morph));
       }
     }
     if (Math.abs(next - this.featurePadding) < 0.5) return;
     this.featurePadding = next;
-    this.onFeaturePaddingChange?.(next);
+    this.options.onFeaturePaddingChange?.(next);
   }
 
   private resetDynamicEntry(entry: Entry): void {
@@ -465,51 +387,10 @@ export class LiquidGooeyEngine {
     return true;
   }
 
-  private readBox(entry: Entry, group: HTMLElement): BlobBox {
-    const target = (entry.host.firstElementChild as HTMLElement | null) ?? entry.host;
-    let offset = offsetTo(entry.host, group);
-    let width = entry.host.offsetWidth;
-    let height = entry.host.offsetHeight;
-    if (entry.config.observe) {
-      const targetRect = target.getBoundingClientRect();
-      const groupRect = group.getBoundingClientRect();
-      if (targetRect.width > 0 || targetRect.height > 0) {
-        offset = { x: targetRect.left - groupRect.left, y: targetRect.top - groupRect.top };
-        width = targetRect.width || target.offsetWidth;
-        height = targetRect.height || target.offsetHeight;
-      } else {
-        offset = offsetTo(target, group);
-        width = target.offsetWidth || entry.host.offsetWidth;
-        height = target.offsetHeight || entry.host.offsetHeight;
-      }
-    }
-    const radii =
-      entry.config.radius === undefined
-        ? measureRadius(target, width, height)
-        : normalizeRadius(entry.config.radius);
-    return { x: offset.x, y: offset.y, w: width, h: height, r: radii };
-  }
-
-  private dynamicTarget(
-    entry: Entry,
-    box: BlobBox,
-  ): MoveTarget & { w: number; h: number; r: number } {
-    const point = visualPoint(entry.config, entry.current);
-    return {
-      cx: box.x + box.w / 2 + point.x,
-      cy: box.y + box.h / 2 + point.y,
-      scale: point.scale,
-      scaleY: point.scaleY,
-      w: box.w,
-      h: box.h,
-      r: box.r[0] ?? 0,
-    };
-  }
-
   private dynamicFrame(entry: Entry, box: BlobBox, dt: number, first: boolean): SurfaceFrame {
-    const target = this.dynamicTarget(entry, box);
+    const target = dynamicTarget(box, visualPoint(entry.config, entry.current));
     const snap = this.reducedMotion || (!this.claimed && !first);
-    const group = this.getGroup();
+    const group = this.options.getGroup();
     if (entry.config.deformation) {
       return entry.config.deformation.paint({ group, host: entry.host, target, box, dt, snap });
     }
@@ -527,27 +408,20 @@ export class LiquidGooeyEngine {
   }
 
   private followFrame(entry: Entry, box: BlobBox, dt: number): SurfaceFrame {
-    const target = this.dynamicTarget(entry, box);
+    const target = dynamicTarget(box, visualPoint(entry.config, entry.current));
     entry.move ??= createMoveState(target);
     if (this.reducedMotion) snapMoveState(entry.move, target);
-    this.moveOptions ??= resolveMoveOptions(this.getGroup());
+    this.moveOptions ??= resolveMoveOptions(this.options.getGroup());
     return advanceMove(entry.move, target, box, this.reducedMotion ? 0 : dt, this.moveOptions);
   }
 
-  private surfaceFrame(
-    entry: Entry,
-    box: BlobBox,
-    dt: number,
-    first: boolean,
-    changed: boolean,
-  ): SurfaceFrame {
+  private surfaceFrame({ entry, box, change }: Measurement, dt: number): SurfaceFrame {
     const dynamic = this.isDynamic(entry);
     // A web layout change may start movement independently of a React update.
     if (
-      !first &&
-      changed &&
+      change === 'changed' &&
       this.mode === 'static' &&
-      (dynamic || this.follow) &&
+      (dynamic || this.options.follow) &&
       !this.ensureClaim()
     ) {
       if (dynamic) {
@@ -555,116 +429,59 @@ export class LiquidGooeyEngine {
         this.snapEntry(entry);
       } else this.resetMoveEntry(entry);
     }
-    if (dynamic) return this.dynamicFrame(entry, box, dt, first);
-    if (this.follow) return this.followFrame(entry, box, dt);
+    if (dynamic) return this.dynamicFrame(entry, box, dt, change === 'first');
+    if (this.options.follow) return this.followFrame(entry, box, dt);
     return staticFrame(box, visualPoint(entry.config, entry.current), entry.config.blob);
   }
 
-  private loop = (now: number): void => {
-    this.raf = 0;
-    if (this.disposed || this.items.size === 0) {
-      this.awake = false;
-      return;
+  private renderGroup(group: HTMLElement, dt: number): boolean {
+    // Finish all layout reads before the first SVG write. Each box carries
+    // one change classification, with no parallel id sets to reconcile.
+    const read = boxReader(group);
+    const measurements: Measurement[] = [];
+    for (const entry of this.items.values()) {
+      const box = read(entry.host, entry.config);
+      const change = boxChange(entry.lastBox, box);
+      if (change !== 'steady') {
+        entry.lastBox = box;
+        entry.paint.invalidate();
+      }
+      measurements.push({ entry, box, change });
     }
+    this.updateFeaturePadding();
+    let active = false;
+    for (const measurement of measurements) {
+      const { entry, change } = measurement;
+      const frame = this.surfaceFrame(measurement, dt);
+      if (entry.paint.write(frame) || change !== 'steady' || (this.claimed && frame.moving))
+        active = true;
+    }
+    return active;
+  }
 
+  private loop = (now: number): void => {
+    if (!this.items.size) return;
     const dt =
       this.lastFrameTime === null ? 1 / 60 : Math.max(0, (now - this.lastFrameTime) / 1000);
     this.lastFrameTime = now;
-
     let moving = false;
     for (const entry of this.items.values()) {
       if (this.advanceEntry(entry, now)) moving = true;
     }
-
-    const group = this.getGroup();
-    let geometryChanged = false;
-    if (group) {
-      const boxes = new Map<string, BlobBox>();
-      const firstBoxIds = new Set<string>();
-      const changedBoxIds = new Set<string>();
-      for (const entry of this.items.values()) boxes.set(entry.id, this.readBox(entry, group));
-      for (const entry of this.items.values()) {
-        const box = boxes.get(entry.id);
-        if (!box) continue;
-        const isFirstBox = entry.lastBox === null;
-        const boxChanged = !sameBox(entry.lastBox, box);
-        if (isFirstBox) firstBoxIds.add(entry.id);
-        if (boxChanged) changedBoxIds.add(entry.id);
-        if (boxChanged) {
-          entry.lastBox = box;
-          entry.paint.invalidate();
-          geometryChanged = true;
-        }
-      }
-      this.updateFeaturePadding();
-      for (const entry of this.items.values()) {
-        const box = boxes.get(entry.id);
-        if (!box) continue;
-        const isFirstBox = firstBoxIds.has(entry.id);
-        const boxChanged = changedBoxIds.has(entry.id);
-        const frame = this.surfaceFrame(entry, box, dt, isFirstBox, boxChanged);
-        if (entry.paint.write(frame)) geometryChanged = true;
-        if (this.claimed && frame.moving) moving = true;
-      }
-    }
-
-    this.needsPaint = false;
-    if (moving || geometryChanged) this.touch(now);
-    const stillWithinSettleWindow = now - this.lastActivity < 500;
-    if (moving || this.needsPaint || stillWithinSettleWindow) {
-      this.raf = this.requestFrame(this.loop);
+    const group = this.options.getGroup();
+    const painted = group && this.renderGroup(group, dt);
+    if (moving || painted) this.touch(now);
+    this.frame = null;
+    if (now - this.lastActivity < 500) {
+      this.wake();
       return;
     }
-
-    this.awake = false;
-    this.changeMotion('settle');
     this.lastFrameTime = null;
+    this.changeMotion('settle');
   };
 
-  private ensureSources(): void {
-    if (this.mutationObserver) return;
-    const group = this.getGroup();
-    if (!group || typeof MutationObserver === 'undefined') return;
-    this.mutationObserver = new MutationObserver((mutations) => {
-      let externalChange = false;
-      for (const mutation of mutations) {
-        const target = mutation.target;
-        if (target instanceof Element && target.closest('[data-liquid-gooey-silhouette]')) {
-          continue;
-        }
-        if (mutation.type === 'attributes' && mutation.attributeName === 'style') {
-          const entry = [...this.items.values()].find((item) => item.host === target);
-          if (entry?.paint.ownsTransform) continue;
-        }
-        externalChange = true;
-        break;
-      }
-      if (externalChange) {
-        this.touch();
-        this.wake();
-      }
-    });
-    this.mutationObserver.observe(group, {
-      attributes: true,
-      attributeFilter: ['class', 'style'],
-      childList: true,
-      subtree: true,
-    });
-
-    const wake = (): void => {
-      this.touch();
-      this.wake();
-    };
-    for (const event of ['transitionrun', 'animationstart', 'pointerdown']) {
-      group.addEventListener(event, wake, true);
-      this.removeListeners.push(() => group.removeEventListener(event, wake, true));
-    }
-    window.addEventListener('scroll', wake, { capture: true, passive: true });
-    this.removeListeners.push(() => window.removeEventListener('scroll', wake, true));
-  }
-
   private detach(entry: Entry): void {
-    entry.resizeObserver?.disconnect();
+    this.layout.unobserve(entry.host);
     entry.paint.dispose();
     entry.config.deformation?.reset(entry.host);
   }
@@ -675,14 +492,6 @@ export class LiquidGooeyEngine {
     this.detach(entry);
     this.items.delete(id);
     this.updateFeaturePadding();
-    if (this.items.size === 0) {
-      if (this.raf) this.cancelFrame(this.raf);
-      this.raf = 0;
-      this.awake = false;
-      this.changeMotion('settle');
-      this.lastFrameTime = null;
-      this.featurePadding = 0;
-      this.onFeaturePaddingChange?.(0);
-    }
+    if (!this.items.size) this.stop();
   }
 }

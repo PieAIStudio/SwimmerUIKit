@@ -65,7 +65,7 @@ export class LiquidPaint {
     host.style.transformOrigin = 'center';
   }
 
-  get ownsTransform(): boolean {
+  private get ownsTransform(): boolean {
     return this.transform === this.host.style.transform;
   }
 

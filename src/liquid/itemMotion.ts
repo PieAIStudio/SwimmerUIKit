@@ -1,6 +1,6 @@
 import type { LiquidDeformation } from './deformation';
-import type { MorphTuning } from './evolve';
-import type { BlobShape, CornerRadii } from './geometry';
+import type { EvolveTarget, MorphTuning } from './evolve';
+import type { BlobBox, BlobShape, CornerRadii } from './geometry';
 import type { Transition } from './spring';
 import { finite } from './motionTokens';
 
@@ -103,5 +103,17 @@ export function sampleMotion(motion: Motion, target: Point, now: number): Point 
     y: motion.from.y + (target.y - motion.from.y) * eased,
     scale: motion.from.scale + (target.scale - motion.from.scale) * eased,
     scaleY: motion.from.scaleY + (target.scaleY - motion.from.scaleY) * eased,
+  };
+}
+
+export function dynamicTarget(box: BlobBox, point: Point): EvolveTarget {
+  return {
+    cx: box.x + box.w / 2 + point.x,
+    cy: box.y + box.h / 2 + point.y,
+    scale: point.scale,
+    scaleY: point.scaleY,
+    w: box.w,
+    h: box.h,
+    r: box.r[0] ?? 0,
   };
 }

@@ -247,3 +247,44 @@ describe('liquid paint ownership', () => {
     expect(svg.querySelectorAll('circle')).toHaveLength(0);
   });
 });
+
+describe('measurement and registration lifetime', () => {
+  it('ignores a stale cleanup after another host registers the same id', async () => {
+    const { engine, add } = scene();
+    const previous = add();
+    const current = add();
+    previous.remove();
+    engine.update('a', { x: 44, transition: { duration: 0 } });
+    await frame();
+    expect(current.host.style.transform).toContain('44px');
+    expect(current.blob.getAttribute('transform')).toContain('translate(54 12)');
+    expect(engine.getDebugState().itemCount).toBe(1);
+    current.remove();
+    expect(engine.getDebugState().itemCount).toBe(0);
+  });
+
+  it('tracks a wrapper moved by CSS after the animation has gone to sleep', async () => {
+    const { engine, add } = scene({ reducedMotion: true });
+    const { host, blob } = add('a', { x: 24 });
+    await settle(engine);
+    expect(blob.getAttribute('transform')).toContain('translate(34 12)');
+    host.style.left = '66px';
+    await Promise.resolve();
+    await frame();
+    expect(blob.getAttribute('transform')).toContain('translate(90 12)');
+    expect(getLiquidGooeyBudget().activeGroups).toBe(0);
+    await settle(engine);
+  });
+
+  it('wakes for an observed child after sleep and tracks its rendered border box', async () => {
+    const { engine, add } = scene();
+    const { child, blob } = add('a', { observe: true });
+    await settle(engine);
+    child.style.transform = 'translate(30px, 7px)';
+    await Promise.resolve();
+    await frame();
+    expect(blob.getAttribute('transform')).toContain('translate(40 19)');
+    await settle(engine);
+    expect(getLiquidGooeyBudget().activeGroups).toBe(0);
+  });
+});
