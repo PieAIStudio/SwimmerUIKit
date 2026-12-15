@@ -36,6 +36,16 @@ import { easingFunction, resolveTransition, type Transition } from './spring';
 
 export type LiquidGooeyMotionMode = 'static' | 'animated' | 'reduced';
 
+type MotionEvent = 'acquire' | 'settle' | 'reduce' | 'resume';
+
+// The group owns a budget slot exactly while animated. A single item snapping
+// cannot release the group while another item is still moving.
+const motionTransitions = {
+  static: { acquire: 'animated', settle: 'static', reduce: 'reduced', resume: 'static' },
+  animated: { acquire: 'animated', settle: 'static', reduce: 'reduced', resume: 'animated' },
+  reduced: { acquire: 'reduced', settle: 'reduced', reduce: 'reduced', resume: 'static' },
+} as const satisfies Record<LiquidGooeyMotionMode, Record<MotionEvent, LiquidGooeyMotionMode>>;
+
 export type LiquidGooeyEffect = 'morph';
 
 export interface LiquidGooeyItemConfig {
@@ -222,17 +232,13 @@ export class LiquidGooeyEngine {
 
   private lastActivity = 0;
 
-  private claimed = false;
-
   private budgetWarningEmitted = false;
-
-  private reducedMotion: boolean;
 
   private filterArea = 0;
 
   private featurePadding = 0;
 
-  private mode: LiquidGooeyMotionMode = 'static';
+  private mode: LiquidGooeyMotionMode;
 
   private lastFrameTime: number | null = null;
 
@@ -253,7 +259,7 @@ export class LiquidGooeyEngine {
   }) {
     this.getGroup = options.getGroup;
     this.getFilterArea = options.getFilterArea;
-    this.reducedMotion = options.reducedMotion ?? false;
+    this.mode = options.reducedMotion ? 'reduced' : 'static';
     this.onModeChange = options.onModeChange;
     this.onFeaturePaddingChange = options.onFeaturePaddingChange;
     this.follow = options.follow ?? false;
@@ -311,86 +317,56 @@ export class LiquidGooeyEngine {
       entry.config.deformation?.reset(entry.host);
     entry.config = config;
     this.updateFeaturePadding();
-    if (!targetChanged) {
-      if (behaviorChanged) {
-        entry.lastPaint = null;
-        if (!this.isDynamic(entry)) this.resetDynamicEntry(entry);
-        if (this.isDynamic(entry) && !this.reducedMotion) {
-          if (this.ensureClaim()) this.setMode('animated');
-          else {
-            this.snapEntry(entry);
-            this.resetDynamicEntry(entry);
-            this.setMode('static');
-          }
-        }
-        this.touch();
-        this.wake();
-      }
+    if (targetChanged) {
+      const now = this.now();
+      this.advanceEntry(entry, now);
+      entry.target = target;
+      this.moveToTarget(entry, now);
+      this.touch(now);
+    } else if (behaviorChanged) {
+      entry.lastPaint = null;
+      if (!this.isDynamic(entry)) this.resetDynamicEntry(entry);
+      else if (!this.reducedMotion && !this.ensureClaim()) this.snapAndReset(entry);
+      this.touch();
+    } else return;
+    this.wake();
+  }
+
+  private moveToTarget(entry: Entry, now: number): void {
+    if (this.reducedMotion) return this.snapAndReset(entry);
+    const { duration, easing } = resolveTransition(entry.config.transition);
+    const contentMoves = duration > 0;
+    const animate = contentMoves || this.follow || this.isDynamic(entry);
+    if (!animate || !this.ensureClaim()) return this.snapAndReset(entry);
+    // Follow can animate the silhouette independently of a jumping host.
+    // An observed host is already moved by the caller.
+    if (!contentMoves || entry.config.observe) {
+      this.snapEntry(entry);
+      entry.lastPaint = null;
       return;
     }
+    entry.motion = {
+      from: { ...entry.current },
+      to: { ...entry.target },
+      start: now + (entry.config.delay ?? 0),
+      duration,
+      ease: easingFunction(easing),
+    };
+    entry.host.style.willChange = 'transform';
+  }
 
-    const now = this.now();
-    this.advanceEntry(entry, now);
-    entry.target = target;
-
-    if (this.reducedMotion) {
-      this.snapEntry(entry);
-      this.resetMoveEntry(entry);
-      this.resetDynamicEntry(entry);
-      this.setMode('reduced');
-    } else {
-      const transition = resolveTransition(config.transition);
-      const contentShouldAnimate = transition.duration > 0;
-      const shouldAnimate = contentShouldAnimate || this.follow || this.isDynamic(entry);
-      if (!shouldAnimate || !this.ensureClaim()) {
-        this.snapEntry(entry);
-        this.resetMoveEntry(entry);
-        this.resetDynamicEntry(entry);
-        this.setMode('static');
-      } else if (!contentShouldAnimate || config.observe) {
-        // A follow surface may still animate when the content has no explicit
-        // transition: the host jumps, while the filtered silhouette catches up.
-        // An observed item is already moved by the caller, so its wrapper must
-        // never receive a second component-driven transform.
-        entry.current = { ...target };
-        entry.motion = null;
-        entry.host.style.willChange = '';
-        entry.lastPaint = null;
-        this.applyHost(entry);
-        this.setMode('animated');
-      } else {
-        entry.motion = {
-          from: { ...entry.current },
-          to: { ...target },
-          start: now + (config.delay ?? 0),
-          duration: transition.duration,
-          ease: easingFunction(transition.easing),
-        };
-        entry.host.style.willChange = config.observe ? '' : 'transform';
-        this.setMode('animated');
-      }
-    }
-    this.touch(now);
-    this.needsPaint = true;
-    this.wake();
+  private snapAndReset(entry: Entry): void {
+    this.snapEntry(entry);
+    this.resetMoveEntry(entry);
+    this.resetDynamicEntry(entry);
   }
 
   setReducedMotion(reduced: boolean): void {
     if (this.reducedMotion === reduced) return;
-    this.reducedMotion = reduced;
     if (reduced) {
-      const now = this.now();
-      for (const entry of this.items.values()) {
-        this.advanceEntry(entry, now);
-        this.snapEntry(entry);
-        this.resetMoveEntry(entry);
-        this.resetDynamicEntry(entry);
-      }
-      this.releaseClaim();
-      this.setMode('reduced');
-    } else if (!this.claimed) {
-      this.setMode('static');
+      for (const entry of this.items.values()) this.snapAndReset(entry);
     }
+    this.changeMotion(reduced ? 'reduce' : 'resume');
     this.touch();
     this.needsPaint = true;
     this.wake();
@@ -401,13 +377,8 @@ export class LiquidGooeyEngine {
     if (Math.abs(area - this.filterArea) < 0.5) return;
     this.filterArea = area;
     if (this.claimed && area > getLiquidGooeyBudget().maxFilterArea) {
-      for (const entry of this.items.values()) {
-        this.snapEntry(entry);
-        this.resetMoveEntry(entry);
-        this.resetDynamicEntry(entry);
-      }
-      this.releaseClaim();
-      this.setMode(this.reducedMotion ? 'reduced' : 'static');
+      for (const entry of this.items.values()) this.snapAndReset(entry);
+      this.changeMotion('settle');
     }
     this.needsPaint = true;
     this.wake();
@@ -435,7 +406,7 @@ export class LiquidGooeyEngine {
       this.removeTailElements(entry);
     }
     this.items.clear();
-    this.releaseClaim();
+    this.changeMotion('settle');
     this.awake = false;
     this.lastFrameTime = null;
   }
@@ -467,22 +438,32 @@ export class LiquidGooeyEngine {
     this.lastActivity = now;
   }
 
-  private setMode(mode: LiquidGooeyMotionMode): void {
-    if (this.mode === mode) return;
-    this.mode = mode;
-    this.onModeChange?.(mode);
+  private get reducedMotion(): boolean {
+    return this.mode === 'reduced';
+  }
+
+  private get claimed(): boolean {
+    return this.mode === 'animated';
+  }
+
+  private changeMotion(event: MotionEvent): void {
+    const next = motionTransitions[this.mode][event];
+    if (this.mode === next) return;
+    if (this.claimed) releaseLiquidGooeyAnimation();
+    this.mode = next;
+    this.onModeChange?.(next);
   }
 
   private ensureClaim(): boolean {
-    if (this.claimed) return true;
+    if (this.mode !== 'static') return this.claimed;
     const areaFromHost = this.getFilterArea();
     if (Number.isFinite(areaFromHost)) this.filterArea = Math.max(0, areaFromHost);
     if (!tryAcquireLiquidGooeyAnimation(this.filterArea)) {
       this.warnBudgetFallback();
       return false;
     }
-    this.claimed = true;
     this.moveOptions = resolveMoveOptions(this.getGroup());
+    this.changeMotion('acquire');
     return true;
   }
 
@@ -519,12 +500,6 @@ export class LiquidGooeyEngine {
     this.removeListeners.length = 0;
     this.lastFrameTime = null;
     this.budgetWarningEmitted = false;
-  }
-
-  private releaseClaim(): void {
-    if (!this.claimed) return;
-    releaseLiquidGooeyAnimation();
-    this.claimed = false;
   }
 
   private isDeformed(entry: Entry): boolean {
@@ -840,8 +815,6 @@ export class LiquidGooeyEngine {
       if (!this.ensureClaim()) {
         this.resetMoveEntry(entry);
         entry.move = createMoveState(target);
-      } else {
-        this.setMode('animated');
       }
     }
     if (!entry.move) entry.move = createMoveState(target);
@@ -931,8 +904,6 @@ export class LiquidGooeyEngine {
           if (!this.ensureClaim()) {
             this.resetDynamicEntry(entry);
             this.snapEntry(entry);
-          } else {
-            this.setMode('animated');
           }
         }
         const paint = this.isDeformed(entry)
@@ -956,8 +927,7 @@ export class LiquidGooeyEngine {
     }
 
     this.awake = false;
-    this.releaseClaim();
-    this.setMode(this.reducedMotion ? 'reduced' : 'static');
+    this.changeMotion('settle');
     this.lastFrameTime = null;
   };
 
@@ -1017,7 +987,7 @@ export class LiquidGooeyEngine {
       if (this.raf) this.cancelFrame(this.raf);
       this.raf = 0;
       this.awake = false;
-      this.releaseClaim();
+      this.changeMotion('settle');
       this.lastFrameTime = null;
       this.featurePadding = 0;
       this.onFeaturePaddingChange?.(0);
