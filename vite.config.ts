@@ -52,6 +52,9 @@ export default defineConfig({
       },
     },
   ],
+  server: {
+    watch: { ignored: [`${resolve(import.meta.dirname, '.worktrees').replaceAll('\\', '/')}/**`] },
+  },
   build: {
     cssCodeSplit: false,
     lib: {
